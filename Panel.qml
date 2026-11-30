@@ -16,6 +16,16 @@ Panel {
   // widget is mounted once per monitor and only renders what the service holds.
   readonly property var service: bar && bar.shell ? bar.shell.serviceFor(moduleName) : null
   readonly property var buds: service ? service.state : ({})
+  // keepLoaded keeps an older service across an update; this is the apiVersion this panel needs.
+  readonly property int expectedServiceApi: 1
+  readonly property bool serviceStale: !!service && service.apiVersion !== expectedServiceApi
+  // Calls only what the running service has, so a stale one cannot throw.
+  function callService(name, args) {
+    if (service && typeof service[name] === "function") service[name].apply(service, args || [])
+  }
+  function pushToService(name, value) {
+    if (service && name in service) service[name] = value
+  }
 
   readonly property bool connected: buds.connected === true
   readonly property string noise: String(buds.noise || "off")
@@ -107,13 +117,12 @@ Panel {
     return actions
   }
   function findAction(value) {
-    if (!service) return
-    if (value === "ring") service.findStart()
-    else if (value === "stop") service.findStop()
+    if (value === "ring") callService("findStart")
+    else if (value === "stop") callService("findStop")
     else if (value === "left" && findMuteEnabled("left"))
-      service.findMute(findMuted.left !== true, findMuted.right === true)
+      callService("findMute", [findMuted.left !== true, findMuted.right === true])
     else if (value === "right" && findMuteEnabled("right"))
-      service.findMute(findMuted.left === true, findMuted.right !== true)
+      callService("findMute", [findMuted.left === true, findMuted.right !== true])
   }
   function findActionIndex(value) {
     for (var i = 0; i < findActions.length; i++)
@@ -227,19 +236,86 @@ Panel {
     ? t("pair", "Pair") : t("search", "Search")
   readonly property bool searchButtonVisible: searchPhase !== "connecting"
   readonly property bool searchButtonEnabled: searchPhase !== "searching"
+  readonly property bool searchRowVisible: !connected && !!service && searchButtonVisible
 
+  // Set only when this instance started discovery: a scan someone else runs is never ours to stop.
+  property bool owesDiscoveryStop: false
+
+  // Discovery itself follows `searching` through the timers below.
   function startSearch() {
     if (!adapter || searching) return
     everSearched = true
     searching = true
-    if (!adapter.discovering) adapter.discovering = true
     searchTimeoutTimer.restart()
   }
 
   function stopScanning() {
     searching = false
     searchTimeoutTimer.stop()
-    if (adapter && adapter.discovering) adapter.discovering = false
+  }
+
+  // Another monitor's copy of this widget that is searching right now, if any.
+  function searchingSibling() {
+    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i]
+      if (item && item !== root && item.searching === true && "owesDiscoveryStop" in item) return item
+    }
+    return null
+  }
+
+  // Starts discovery while searching, and retries while BlueZ refuses (adapter still powering up).
+  Timer {
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.searching && root.adapter !== null && root.adapter.enabled && !root.adapter.discovering
+    onTriggered: {
+      root.owesDiscoveryStop = true
+      root.adapter.discovering = true
+    }
+  }
+
+  // Bound to the confirmed state, because a stop sent before BlueZ confirms the start is swallowed.
+  Timer {
+    id: discoveryStop
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    property int attempts: 0
+    running: !root.searching && root.owesDiscoveryStop && root.adapter !== null && root.adapter.discovering === true
+    onRunningChanged: if (running) attempts = 0
+    onTriggered: {
+      var sibling = root.searchingSibling()
+      if (sibling) {
+        sibling.owesDiscoveryStop = true
+        root.owesDiscoveryStop = false
+        return
+      }
+      attempts += 1
+      if (attempts > 3) { root.owesDiscoveryStop = false; return }
+      root.adapter.discovering = false
+    }
+  }
+
+  // Settled once BlueZ reports discovery down, however it ended.
+  Connections {
+    target: root.adapter
+    function onDiscoveringChanged() {
+      if (root.adapter && !root.adapter.discovering) root.owesDiscoveryStop = false
+    }
+  }
+
+  // Destroyed mid-search (reload, monitor unplug): hand the stop to a searching sibling or stop now.
+  Component.onDestruction: {
+    if (!owesDiscoveryStop) return
+    var sibling = searchingSibling()
+    if (sibling) { sibling.owesDiscoveryStop = true; return }
+    // A surviving sibling's stop timer also catches a start BlueZ confirms after this write.
+    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
+    for (var i = 0; i < items.length; i++)
+      if (items[i] && items[i] !== root && "owesDiscoveryStop" in items[i]) items[i].owesDiscoveryStop = true
+    if (adapter !== null && adapter.discovering) adapter.discovering = false
   }
 
   function connectFound() {
@@ -281,9 +357,10 @@ Panel {
     connecting = false
     connectTimeoutTimer.stop()
     everSearched = false
+    cancelInstallConfirm()
     // Closing the panel stops ringing: once it is closed there is no Stop
     // button left. Only while it rings, so the last reason survives a close.
-    if (findActive && service) service.findStop()
+    if (findActive) callService("findStop")
   }
 
   Timer {
@@ -325,11 +402,11 @@ Panel {
   readonly property bool firmwareCheck: setting("firmwareCheck", true) === true
   readonly property bool updateCheck: setting("updateCheck", true) === true
   function pushLowBatterySettings() {
-    if (!service) return
-    service.lowBatteryEnabled = lowBatteryEnabled
-    service.lowBatteryThreshold = lowBatteryThreshold
-    service.firmwareCheck = firmwareCheck
-    service.updateCheck = updateCheck
+    // Threshold first: enabling runs a check, which must use the user's value.
+    pushToService("lowBatteryThreshold", lowBatteryThreshold)
+    pushToService("lowBatteryEnabled", lowBatteryEnabled)
+    pushToService("firmwareCheck", firmwareCheck)
+    pushToService("updateCheck", updateCheck)
   }
   onServiceChanged: pushLowBatterySettings()
   onLowBatteryEnabledChanged: pushLowBatterySettings()
@@ -360,9 +437,24 @@ Panel {
         rows.push({type: "eq", index: r})
     if (codecOptions.length > 1) rows.push({type: "codec"})
     if (findVisible) rows.push({type: "find"})
+    if (fwInstallVisible) rows.push({type: "fwInstall"})
+    if (fwConfirmVisible) rows.push({type: "fwConfirm"})
+    if (installCancellable) rows.push({type: "fwCancel"})
+    if (fwDismissVisible) rows.push({type: "fwDismiss"})
+    if (searchRowVisible) rows.push({type: "search"})
     return rows
   }
   readonly property int cursorCount: focusableRows.length
+  // Rows come and go (confirm, install stages); keep the cursor on one that exists.
+  onCursorCountChanged: if (cursorCount > 0 && cursorIndex >= cursorCount) selectCursor(cursorCount - 1)
+  // A different row sliding under the cursor re-derives its chip, so Install now is never inherited.
+  property string cursorRowKey: ""
+  function rowKey(row) { return row ? row.type + ":" + (row.index === undefined ? "" : row.index) : "" }
+  onFocusableRowsChanged: if (rowKey(focusedRow()) !== cursorRowKey) selectCursor(cursorIndex)
+  function rowHasCursor(type) {
+    var row = focusedRow()
+    return row !== null && row.type === type
+  }
 
 
   readonly property var modeOptions: {
@@ -423,11 +515,11 @@ Panel {
     return rows
   }
 
-  function setNoise(mode) { if (service) service.setNoise(mode) }
-  function cycle() { if (service) service.cycle() }
-  function setToggle(name, value) { if (service) service.setToggle(name, value) }
-  function setCodec(profile) { if (service) service.setCodec(profile) }
-  function setEq(preset) { if (service) service.setEq(preset) }
+  function setNoise(mode) { callService("setNoise", [mode]) }
+  function cycle() { callService("cycle") }
+  function setToggle(name, value) { callService("setToggle", [name, value]) }
+  function setCodec(profile) { callService("setCodec", [profile]) }
+  function setEq(preset) { callService("setEq", [preset]) }
 
   // ---- firmware installation --------------------------------------------
   readonly property var install: buds.firmware_install || null
@@ -437,6 +529,34 @@ Panel {
   readonly property bool installCancellable: ["downloading", "opening", "waiting",
                                               "transferring"].indexOf(installStage) >= 0
   property bool confirmInstall: false
+  // The build the user clicked Install on; "Install now" sends this one, never a newer offer.
+  property string confirmBuild: ""
+  readonly property string offeredBuild: firmwareUpdate ? String(firmwareUpdate.build || "") : ""
+  onOfferedBuildChanged: cancelInstallConfirm()
+  // An install starting anywhere ends this prompt, so it cannot come back after the install.
+  onInstallChanged: if (install) cancelInstallConfirm()
+  readonly property bool fwOfferInstallable: connected && firmwareBuild !== null && firmwareUpdate !== null
+                                             && firmwareUpdate.installable === true && !install
+  readonly property bool fwInstallVisible: fwOfferInstallable && !confirmInstall
+  readonly property bool fwConfirmVisible: fwOfferInstallable && confirmInstall && confirmBuild === offeredBuild
+  readonly property bool fwDismissVisible: install !== null && !installActive
+  // Install now first, Not now second; the cursor lands on Not now.
+  readonly property var fwConfirmActions: [{value: "now"}, {value: "notnow"}]
+  function askInstallConfirm() {
+    if (!fwInstallVisible) return
+    confirmBuild = offeredBuild
+    confirmInstall = true
+    selectCursor(rowIndexFor("fwConfirm"))
+  }
+  function cancelInstallConfirm() {
+    confirmInstall = false
+    confirmBuild = ""
+  }
+  function installConfirmed() {
+    var build = confirmBuild
+    cancelInstallConfirm()
+    if (build !== "") callService("installFirmware", [build])
+  }
   readonly property var firmwareLatest: buds.firmware_latest || ({})
   readonly property int installStep: ({"downloading": 0, "opening": 1, "waiting": 1, "transferring": 1,
                                        "installing": 2, "rebooting": 3, "done": 4})[installStage] ?? -1
@@ -474,7 +594,8 @@ Panel {
   function pluginStatusText() {
     switch (String(pluginInfo.status || "")) {
     case "latest": return "✓ " + t("pluginLatest", "latest")
-    case "available": return "↑ " + pluginInfo.latest + " " + t("pluginAvailable", "available")
+    case "available":
+      return "↑ " + (pluginInfo.latest ? String(pluginInfo.latest) + " " : "") + t("pluginAvailable", "available")
     case "checking": return t("pluginChecking", "checking…")
     }
     return ""
@@ -534,7 +655,8 @@ Panel {
   }
 
   function isChipRow(row) {
-    return !!row && (row.type === "modes" || row.type === "eq" || row.type === "codec" || row.type === "find")
+    return !!row && (row.type === "modes" || row.type === "eq" || row.type === "codec" || row.type === "find"
+                     || row.type === "fwConfirm")
   }
 
   function groupOptions(row) {
@@ -542,7 +664,9 @@ Panel {
     if (row.type === "modes") return root.modeOptions
     if (row.type === "eq") return root.eqRows[row.index] || []
     if (row.type === "find") return root.findActions
-    return root.codecOptions
+    if (row.type === "fwConfirm") return root.fwConfirmActions
+    if (row.type === "codec") return root.codecOptions
+    return []
   }
 
   // Index of the chip that is on in a chip row, or -1 (the active preset can
@@ -552,6 +676,7 @@ Panel {
     if (row.type === "modes") return modeGroup.selectedOptionIndex()
     if (row.type === "codec") return codecGroup.selectedOptionIndex()
     if (row.type === "find") return 0
+    if (row.type === "fwConfirm") return 1
     var opts = groupOptions(row)
     for (var i = 0; i < opts.length; i++)
       if (optionValue(opts[i]) === root.eq) return i
@@ -577,6 +702,7 @@ Panel {
   function selectCursor(index) {
     cursorIndex = Math.max(0, Math.min(cursorCount - 1, index))
     var row = focusedRow()
+    cursorRowKey = rowKey(row)
     if (isChipRow(row)) {
       var opts = groupOptions(row)
       var selected = selectedGroupIndex(row)
@@ -612,6 +738,17 @@ Panel {
     } else if (row.type === "find") {
       var action = root.findActions[groupIndex]
       if (action) findAction(action.value)
+    } else if (row.type === "fwInstall") {
+      askInstallConfirm()
+    } else if (row.type === "fwConfirm") {
+      if (groupIndex === 0) installConfirmed()
+      else cancelInstallConfirm()
+    } else if (row.type === "fwCancel") {
+      callService("cancelFirmware")
+    } else if (row.type === "fwDismiss") {
+      callService("dismissFirmware")
+    } else if (row.type === "search") {
+      onSearchButtonClicked()
     }
   }
 
@@ -652,7 +789,8 @@ Panel {
       onActivateRequested: root.activateCursor()
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onTextKey: function(text) {
+      onTextKey: function(text, modifiers) {
+        if (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
         var index = ["1", "2", "3", "4"].indexOf(text)
         if (index >= 0 && index < root.modes.length && root.connected)
           root.setNoise(root.modes[index])
@@ -712,6 +850,18 @@ Panel {
               width: parent.width
             }
           }
+        }
+
+        // Shown when an update left the previous service running.
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          visible: root.serviceStale
+          text: root.t("restartShell", "Plugin updated — restart the shell (omarchy-restart-shell)")
+          color: root.urgent
+          wrapMode: Text.WordWrap
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
         }
 
         // ---------- Battery: one bar per earbud, plus the case ----------
@@ -1168,32 +1318,33 @@ Panel {
           }
 
           Button {
-            visible: root.firmwareUpdate !== null && root.firmwareUpdate.installable === true
-                     && !root.install && !root.confirmInstall
-            text: root.t("fwInstall", "Install") + " " + (root.firmwareUpdate ? root.firmwareUpdate.build : "")
+            visible: root.fwInstallVisible
+            text: root.t("fwInstall", "Install") + " " + root.offeredBuild
             bordered: true
+            hasCursor: root.rowHasCursor("fwInstall")
             foreground: root.foreground
             fontFamily: root.fontFamily
             fontSize: Style.font.caption
-            onClicked: root.confirmInstall = true
+            onClicked: root.askInstallConfirm()
+            onHovered: function(isHovered) { if (isHovered) root.selectCursor(root.rowIndexFor("fwInstall")) }
           }
 
           // Two clicks on purpose: this is the one action here that cannot be undone.
           Column {
             width: parent.width
             spacing: Style.space(6)
-            visible: root.confirmInstall && root.firmwareUpdate !== null
-                     && root.firmwareUpdate.installable === true && !root.install
+            visible: root.fwConfirmVisible
 
             Text {
               textFormat: Text.PlainText
               width: parent.width
               text: root.t("fwConfirm",
-                    "Install " + (root.firmwareUpdate ? root.firmwareUpdate.build : "") + " on both earbuds? "
+                    "Install %1 on both earbuds? "
                     + "It takes about 15 minutes. Keep both earbuds out of the closed case, charged and near "
                     + "this computer, and leave Bluetooth on. The image comes from the community mirror of "
                     + "Samsung's builds and must match the copy reviewed for this plugin before anything is sent. If the transfer stops, the "
                     + "earbuds keep their current firmware, but there is no recovery if an install goes wrong.")
+                    .replace("%1", root.confirmBuild)
               color: root.foreground
               wrapMode: Text.WordWrap
               font.family: root.fontFamily
@@ -1205,21 +1356,32 @@ Panel {
               Button {
                 text: root.t("fwInstallNow", "Install now")
                 bordered: true
+                hasCursor: root.rowHasCursor("fwConfirm") && root.groupIndex === 0
                 foreground: root.urgent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
-                onClicked: {
-                  root.confirmInstall = false
-                  if (root.service && root.firmwareUpdate) root.service.installFirmware(root.firmwareUpdate.build)
+                onClicked: root.installConfirmed()
+                onHovered: function(isHovered) {
+                  if (isHovered) {
+                    root.selectCursor(root.rowIndexFor("fwConfirm"))
+                    root.groupIndex = 0
+                  }
                 }
               }
               Button {
                 text: root.t("fwNotNow", "Not now")
                 bordered: true
+                hasCursor: root.rowHasCursor("fwConfirm") && root.groupIndex === 1
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 fontSize: Style.font.caption
-                onClicked: root.confirmInstall = false
+                onClicked: root.cancelInstallConfirm()
+                onHovered: function(isHovered) {
+                  if (isHovered) {
+                    root.selectCursor(root.rowIndexFor("fwConfirm"))
+                    root.groupIndex = 1
+                  }
+                }
               }
             }
           }
@@ -1294,7 +1456,7 @@ Panel {
                 radius: parent.radius
                 color: root.foreground
                 SequentialAnimation on x {
-                  running: slider.visible && root.installActive
+                  running: slider.visible && root.installActive && root.opened
                   loops: Animation.Infinite
                   NumberAnimation { from: -slider.width; to: installTrack.width; duration: 1400; easing.type: Easing.InOutQuad }
                 }
@@ -1329,20 +1491,24 @@ Panel {
             visible: root.installCancellable
             text: root.t("fwCancel", "Cancel")
             bordered: true
+            hasCursor: root.rowHasCursor("fwCancel")
             foreground: root.foreground
             fontFamily: root.fontFamily
             fontSize: Style.font.caption
-            onClicked: if (root.service) root.service.cancelFirmware()
+            onClicked: root.callService("cancelFirmware")
+            onHovered: function(isHovered) { if (isHovered) root.selectCursor(root.rowIndexFor("fwCancel")) }
           }
 
           Button {
-            visible: root.install !== null && !root.installActive
+            visible: root.fwDismissVisible
             text: root.t("fwDismiss", "OK")
             bordered: true
+            hasCursor: root.rowHasCursor("fwDismiss")
             foreground: root.foreground
             fontFamily: root.fontFamily
             fontSize: Style.font.caption
-            onClicked: if (root.service) root.service.dismissFirmware()
+            onClicked: root.callService("dismissFirmware")
+            onHovered: function(isHovered) { if (isHovered) root.selectCursor(root.rowIndexFor("fwDismiss")) }
           }
         }
 
@@ -1384,9 +1550,11 @@ Panel {
             iconText: "󰂯"
             iconSpinning: root.searchPhase === "searching"
             bordered: true
+            hasCursor: root.rowHasCursor("search")
             foreground: root.foreground
             fontFamily: root.fontFamily
             onClicked: root.onSearchButtonClicked()
+            onHovered: function(isHovered) { if (isHovered) root.selectCursor(root.rowIndexFor("search")) }
           }
         }
 

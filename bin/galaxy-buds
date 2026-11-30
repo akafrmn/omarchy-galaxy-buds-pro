@@ -74,6 +74,12 @@ PROFILE_GONE_ERRORS = ("profile-unavailable", "InvalidArguments", "ServiceUnknow
 # How long a ConnectProfile that "worked" may go without handing us the socket
 # before BlueZ's idea of the link counts as stale.
 STALE_LINK_MS = 3000
+# GLib.IOCondition bits (the poll(2) values), so tests need no PyGObject.
+IO_IN, IO_ERR, IO_HUP, IO_NVAL = 1, 8, 16, 32
+# Seconds a control send may wait for buffer room; inside Find's 1-2 s safety windows.
+SOCKET_TIMEOUT = 0.5
+# Firmware chunks get longer: nothing else may be sent mid-transfer anyway.
+FOTA_SEND_TIMEOUT = 10
 
 MODES = {"off": 0, "anc": 1, "ambient": 2}
 MODE_NAMES = {v: k for k, v in MODES.items()}
@@ -189,6 +195,10 @@ DEFAULTS = {"legacy_frame": False, "wearing": "nibbles", "case_battery": True,
 
 def profile_get(profile, key):
     return profile.get(key, DEFAULTS.get(key))
+
+
+def warn(message):
+    print(message, file=sys.stderr, flush=True)
 
 
 def _crc_table():
@@ -706,7 +716,8 @@ def fetch_firmware_image(build, progress=lambda done, total: None, pinned=PINNED
             raise FirmwareError("unexpected download origin")
         data = bytearray()
         while True:
-            chunk = response.read(min(64 * 1024, size + 1 - len(data)) or 1)
+            # read1: whatever has arrived, so a trickle cannot outlast the deadline.
+            chunk = response.read1(min(64 * 1024, size + 1 - len(data)) or 1)
             if not chunk:
                 break
             data += chunk
@@ -910,6 +921,10 @@ class Daemon:
         self.state = {"connected": False, "model": "unknown", "modes": list(UNKNOWN_PROFILE["modes"]),
                       "plugin": {"version": self.version}}
         self.socket = None
+        # GLib source id of the socket's watch, None while there is none.
+        self.watch = None
+        self.add_watch = lambda fd, job: None
+        self.remove_watch = lambda source: None
         self.buffer = b""
         self.stdin_buffer = b""
         self.device_path = None
@@ -985,7 +1000,12 @@ class Daemon:
         if self.socket or self.connecting or not self.registered:
             return True
         bus = self.bus
-        path, device = self.find_device(bus)
+        try:
+            path, device = self.find_device(bus)
+        except dbus.DBusException as error:
+            # Raising here would cancel the GLib timer for good.
+            warn(f"connect: device lookup failed: {error}")
+            return True
         if not path:
             self.update({"connected": False, "reason": "not paired"})
             return True
@@ -1025,19 +1045,31 @@ class Daemon:
         # Must be async: BlueZ calls NewConnection back on us while this call is
         # in flight, and a blocking call would sit on the reply until it times
         # out without ever servicing that callback.
+        try:
+            dbus.Interface(bus.get_object("org.bluez", path), "org.bluez.Device1").ConnectProfile(
+                self.profile["uuid"],
+                reply_handler=self.on_connect_reply,
+                error_handler=self.on_connect_error)
+        except dbus.DBusException as error:
+            warn(f"connect: ConnectProfile failed: {error}")
+            return True
+        # Only now: a failed call must not leave the retry tick blocked.
         self.connecting = True
-        dbus.Interface(bus.get_object("org.bluez", path), "org.bluez.Device1").ConnectProfile(
-            self.profile["uuid"],
-            reply_handler=self.on_connect_reply,
-            error_handler=self.on_connect_error)
         return True
 
     def refresh_audio(self):
         """Ask PipeWire which output is default and what codecs this card has.
         Runs on the same slow tick as reconnecting -- a card only appears or
         changes when earbuds come and go."""
+        import dbus
         self.default_address = address_from_sink(pactl("get-default-sink").strip())
-        if self.should_retarget():
+        try:
+            retarget = self.should_retarget()
+        except dbus.DBusException as error:
+            # Raising here would cancel the GLib timer for good.
+            warn(f"audio refresh: device lookup failed: {error}")
+            return True
+        if retarget:
             # Switching the audio output to the other pair is how you say which
             # pair you mean. Hand the link over instead of staying on the one
             # that happened to connect first -- after telling this pair to
@@ -1118,11 +1150,14 @@ class Daemon:
 
     def on_new_connection(self, fd):
         import socket
-        from gi.repository import GLib
-        self.link_up(socket.socket(fileno=fd))
-        GLib.io_add_watch(self.socket.fileno(), GLib.PRIORITY_DEFAULT,
-                          GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
-                          self.on_readable)
+        # A link we still hold is dead to BlueZ now: close it and its watch.
+        if self.socket:
+            self.disconnect()
+        sock = socket.socket(fileno=fd)
+        # The fd is non-blocking; a short timeout lets sendall wait for buffer room.
+        sock.settimeout(SOCKET_TIMEOUT)
+        self.link_up(sock)
+        self.watch = self.add_watch(sock.fileno(), self.on_readable)
 
     def link_up(self, sock):
         self.socket = sock
@@ -1139,6 +1174,10 @@ class Daemon:
         self.state.pop("wearing", None)
 
     def disconnect(self):
+        # A watch left on a closed fd spins on NVAL, or doubles up on fd reuse.
+        if self.watch is not None:
+            self.remove_watch(self.watch)
+            self.watch = None
         if self.socket:
             try:
                 self.socket.close()
@@ -1160,21 +1199,27 @@ class Daemon:
         self.flash_on_disconnect()
 
     def on_readable(self, fd, condition):
-        from gi.repository import GLib
-        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
-            self.disconnect()
+        sock = self.socket
+        # A watch outliving its socket must end, never touch the current link.
+        if sock is None or fd != sock.fileno():
             return False
-        try:
-            chunk = self.socket.recv(4096)
-        except OSError:
-            chunk = b""
+        chunk = b""
+        if not condition & (IO_HUP | IO_ERR | IO_NVAL):
+            try:
+                chunk = sock.recv(4096)
+            except OSError:   # socket.timeout included
+                pass
         if not chunk:
+            # Returning False removes the source, so disconnect must not.
+            self.watch = None
             self.disconnect()
             return False
         messages, self.buffer = decode(self.buffer + chunk, profile_get(self.profile, "legacy_frame"))
         for msg_id, payload in messages:
+            if self.socket is not sock:
+                break   # a message dropped the link; the rest belong to it
             self.handle(msg_id, payload)
-        return True
+        return self.socket is sock
 
     def handle(self, msg_id, payload):
         if DEBUG:
@@ -1184,7 +1229,11 @@ class Daemon:
             try:
                 self.handle_fota(msg_id, payload)
             except (IndexError, struct.error):
+                stage = (self.flash or {}).get("stage")
                 self.flash_fail("The earbuds sent a firmware message this plugin does not understand.")
+                # Dropping the link is what ends their FOTA session.
+                if stage in ("opening", "waiting", "transferring"):
+                    self.disconnect()
             return
         try:
             if msg_id == MSG_EXTENDED_STATUS:
@@ -1251,7 +1300,7 @@ class Daemon:
                     print(f"firmware check failed: {error!r}", file=sys.stderr, flush=True)
                 self.defer(lambda: self.firmware_check_failed(model, build))
                 return
-            self.defer(lambda: self.apply_firmware_list(entries, build))
+            self.defer(lambda: self.apply_firmware_list(entries, build, model))
 
         self.spawn(job)
         return True
@@ -1263,14 +1312,15 @@ class Daemon:
             self.update({"firmware_latest": {"status": "unknown"}})
         return False
 
-    def apply_firmware_list(self, entries, build):
+    def apply_firmware_list(self, entries, build, model):
+        # `model` is the one the check started with; the profile may have moved on.
         if not isinstance(entries, list) or not any(decode_firmware(e.get("buildName"))
                                                     for e in entries if isinstance(e, dict)):
-            return self.firmware_check_failed(profile_get(self.profile, "fw_model"), build)
+            return self.firmware_check_failed(model, build)
         newer = latest_build(entries, build)
         notice = ({"build": newer["build"], "label": newer["label"],
                    "installable": newer["build"] in self.pinned} if newer else None)
-        self.firmware_results[(profile_get(self.profile, "fw_model"), build)] = notice
+        self.firmware_results[(model, build)] = notice
         current = ((self.state.get("firmware") or {}).get("build") or {}).get("build")
         if current == build and self.firmware_check:
             self.show_firmware_update(notice)
@@ -1373,7 +1423,9 @@ class Daemon:
         # Nothing else may talk to the earbuds during an install, a search included.
         if self.find:
             self.find_stop("firmware_started")
-        self.flash = {"target": target, "stage": "downloading", "image": None, "mtu": 0, "segment": None}
+        # The dict doubles as this install's token for its download thread.
+        flash = self.flash = {"target": target, "stage": "downloading", "image": None, "mtu": 0,
+                              "segment": None}
         self.update({"firmware_install": {"stage": "downloading", "target": target, "percent": 0}})
         self.flash_deadline(FLASH_REBOOT_TIMEOUT)
 
@@ -1383,7 +1435,7 @@ class Daemon:
             percent = int(100 * done / total) if total else 0
             if percent != last[0]:
                 last[0] = percent
-                self.defer(lambda: self.flash_download_progress(target, done, total, percent) or False)
+                self.defer(lambda: self.flash_download_progress(flash, done, total, percent) or False)
 
         def job():
             try:
@@ -1391,20 +1443,28 @@ class Daemon:
                 image = verify_firmware_image(data, target)
             except Exception as error:  # network, TLS, verification
                 message = str(error) if isinstance(error, FirmwareError) else "Download failed."
-                self.defer(lambda: self.flash_fail(f"Nothing was sent to the earbuds: {message}") or False)
+                self.defer(lambda: self.download_failed(flash, message) or False)
                 return
-            self.defer(lambda: self.start_transfer(image, target) or False)
+            self.defer(lambda: self.start_transfer(image, flash) or False)
 
         self.spawn(job)
 
-    def flash_download_progress(self, target, done, total, percent):
-        if self.flash and self.flash["target"] == target and self.flash["stage"] == "downloading":
+    def downloading(self, flash):
+        return self.flash is flash and flash["stage"] == "downloading"
+
+    def download_failed(self, flash, message):
+        if self.downloading(flash):
+            self.flash_fail(f"Nothing was sent to the earbuds: {message}")
+
+    def flash_download_progress(self, flash, done, total, percent):
+        if self.downloading(flash):
             self.flash_state(stage="downloading", percent=percent, bytes=done, total=total)
             self.flash_deadline(FLASH_REBOOT_TIMEOUT)
 
-    def start_transfer(self, image, target):
-        if not self.flash or self.flash["target"] != target:
+    def start_transfer(self, image, flash):
+        if not self.downloading(flash):
             return
+        target = flash["target"]
         # Things may have changed during the download: check again.
         reasons = flash_preflight(self.state, self.profile, target, self.pinned)
         if reasons:
@@ -1540,10 +1600,14 @@ class Daemon:
             return
         if DEBUG and not quiet:
             print(f">> {msg_id} {bytes(payload).hex(' ')} flags={flags:#x}", file=sys.stderr, flush=True)
+        sock = self.socket
         try:
-            self.socket.sendall(encode(msg_id, payload, profile_get(self.profile, "legacy_frame"), flags))
+            sock.settimeout(FOTA_SEND_TIMEOUT)
+            sock.sendall(encode(msg_id, payload, profile_get(self.profile, "legacy_frame"), flags))
         except OSError:
             self.disconnect()
+            return
+        sock.settimeout(SOCKET_TIMEOUT)
 
     def handle_ack(self, acked, params):
         """The earbuds answer our commands with an ack carrying the value they
@@ -1566,7 +1630,8 @@ class Daemon:
             self.update({"seamless": params[0] == 0})
         elif acked == MSG_LOCK_TOUCHPAD:
             touch = dict(self.state.get("touch", {}))
-            touch["enabled"] = params[0] == 1
+            # Echoes lock_payload's first byte: "byte" models send 1 to lock.
+            touch["enabled"] = params[0] == (0 if self.profile["touch"][0] == "byte" else 1)
             self.update({"touch": touch})
         elif acked == MSG_EQUALIZER and profile_get(self.profile, "eq"):
             # The applied preset on every model, Buds4 included (unlike its
@@ -1739,8 +1804,7 @@ class Daemon:
             request = json.loads(line)
         except ValueError:
             return
-        # An exception here would escape the stdin watch and GLib would drop
-        # it, silently ending every later command.
+        # Valid JSON that is not an object has no command in it.
         if not isinstance(request, dict):
             return
         name = request.get("cmd")
@@ -1826,7 +1890,10 @@ class Daemon:
         self.stdin_buffer += chunk
         while b"\n" in self.stdin_buffer:
             line, self.stdin_buffer = self.stdin_buffer.split(b"\n", 1)
-            self.command(line.decode("utf-8", "replace").strip())
+            try:
+                self.command(line.decode("utf-8", "replace").strip())
+            except Exception as error:  # escaping would make GLib drop the stdin watch
+                warn(f"command failed: {error!r}")
         return True
 
     def register_profile(self):
@@ -1918,6 +1985,9 @@ class Daemon:
         # The lookup runs on a worker thread; its result joins the main loop.
         self.defer = lambda job: GLib.idle_add(job)
         self.schedule = lambda ms, job: GLib.timeout_add(ms, job)
+        mask = GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR | GLib.IOCondition.NVAL
+        self.add_watch = lambda fd, job: GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, mask, job)
+        self.remove_watch = GLib.source_remove
         # Being told to go must not leave the earbuds ringing.
         try:
             import gi

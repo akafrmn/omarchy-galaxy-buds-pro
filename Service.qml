@@ -16,7 +16,10 @@ QtObject {
   property var state: ({})
 
   readonly property string pluginId: "io.github.akafrmn.galaxy-buds-pro"
-  readonly property string helperPath: Qt.resolvedUrl("bin/galaxy-buds").toString().replace(/^file:\/\//, "")
+  // Bump when Panel.qml starts needing something new from this service.
+  readonly property int apiVersion: 1
+  // Decoded so a plugin path with spaces or non-ASCII characters still runs.
+  readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("bin/galaxy-buds").toString().replace(/^file:\/\//, ""))
 
   function send(request) {
     if (daemon.running) daemon.write(JSON.stringify(request) + "\n")
@@ -64,7 +67,8 @@ QtObject {
   // Lives here rather than in Panel.qml: the panel is instantiated once per
   // monitor, so notifying from there would fire one notification per screen.
   // The panel pushes the user's settings down instead (idempotent per monitor).
-  property bool lowBatteryEnabled: true
+  // Off until the widget's setting (on by default) arrives, like the checks above.
+  property bool lowBatteryEnabled: false
   property int lowBatteryThreshold: 15
 
   // Placement nibble 3 means the earbud is sitting in the case; a bud in the
@@ -112,7 +116,7 @@ QtObject {
       var parts = []
       if (leftLow) parts.push("Left " + budBattery("left") + "%")
       if (rightLow) parts.push("Right " + budBattery("right") + "%")
-      notifier.command = [
+      Quickshell.execDetached([
         "omarchy-notification-send",
         "-g", "󰋋",
         "-u", "critical",
@@ -121,14 +125,15 @@ QtObject {
         "-r", "9271",
         (root.state.name || "Galaxy Buds") + " battery low",
         parts.join("  ·  ")
-      ]
-      notifier.running = true
+      ])
     } else if (lowBatteryState.notified && budClear("left") && budClear("right")) {
       lowBatteryState.notified = false
     }
   }
 
   onStateChanged: root.checkLowBattery()
+  onLowBatteryEnabledChanged: root.checkLowBattery()
+  onLowBatteryThresholdChanged: root.checkLowBattery()
 
   // Survives a shell reload so a restart does not re-announce a level the user
   // has already been told about.
@@ -137,13 +142,11 @@ QtObject {
     property bool notified: false
   }
 
-  property Process notifier: Process {}
-
   property Process daemon: Process {
     command: ["/usr/bin/python3", root.helperPath]
     running: true
     stdinEnabled: true
-    onRunningChanged: if (running) { root.pushFirmwareCheck(); root.pushUpdateCheck() }
+    onRunningChanged: if (running) { root.startedAt = Date.now(); root.pushFirmwareCheck(); root.pushUpdateCheck() }
     stdout: SplitParser {
       onRead: function(line) { root.applyLine(line) }
     }
@@ -151,12 +154,22 @@ QtObject {
     // every bar frozen on its last state forever.
     onExited: {
       root.state = {}
-      restartTimer.restart()
+      // A run longer than the cap was healthy: start the backoff over.
+      if (Date.now() - root.startedAt > root.maxRestartDelay) root.restartDelay = root.minRestartDelay
+      root.restartTimer.interval = root.restartDelay
+      root.restartTimer.restart()
+      root.restartDelay = Math.min(root.maxRestartDelay, root.restartDelay * 2)
     }
   }
 
+  // Restart backoff: 3 s, doubling up to 60 s.
+  readonly property int minRestartDelay: 3000
+  readonly property int maxRestartDelay: 60000
+  property int restartDelay: minRestartDelay
+  property double startedAt: 0
+
   property Timer restartTimer: Timer {
-    interval: 3000
+    interval: root.minRestartDelay
     repeat: false
     onTriggered: daemon.running = true
   }

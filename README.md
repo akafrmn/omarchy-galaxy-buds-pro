@@ -88,10 +88,13 @@ Only one program can hold the earbuds' control link at a time (see
 
 ```bash
 omarchy plugin update io.github.akafrmn.galaxy-buds-pro
+omarchy-restart-shell
 ```
 
 Omarchy shows the diff, fast-forwards, and rolls back if the new version fails
-validation.
+validation. Restart the shell afterwards: the plugin's service stays loaded
+across an update, so the new panel would otherwise talk to the old service. The
+panel says so ("Plugin updated — restart the shell") until you do.
 
 The panel shows the installed version at the bottom right (on the firmware
 status line while the earbuds are connected), and with
@@ -176,9 +179,10 @@ Every key is optional. Anything you leave out keeps its English text.
 | `disconnected` | Disconnected. Take them out of the case to reconnect. |
 | `notPaired` | No Galaxy Buds paired. |
 | `serviceOff` | The plugin service is not running. |
+| `restartShell` | Plugin updated — restart the shell (omarchy-restart-shell) |
 | `firmware` / `firmwareUpdate` | Firmware / Update available |
 | `fwInstall` / `fwInstallNow` / `fwNotNow` / `fwCancel` / `fwDismiss` | Install / Install now / Not now / Cancel / OK |
-| `fwConfirm` | The confirmation text before an install |
+| `fwConfirm` | The confirmation text before an install; `%1` is replaced by the build |
 | `fwDownloading` … `fwRefused` | The install stages (see `installText()` in `Panel.qml`) |
 | `fwStepDownload` / `fwStepSend` / `fwStepInstall` / `fwStepRestart` | Download / Send / Install / Restart |
 | `fwLatest` / `fwChecked` / `fwChecking` / `fwUnknown` | Latest version / checked / Checking… / Couldn't check for updates |

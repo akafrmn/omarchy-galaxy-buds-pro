@@ -12,10 +12,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - name: Protocol tests
         run: python tests/test_protocol.py
       - name: Manifest and repo checks
@@ -25,4 +25,4 @@ jobs:
       - name: Compile
         run: python -m py_compile bin/galaxy-buds tools/eq-probe.py tests/*.py
       - name: Ruff
-        run: pipx run ruff check .
+        run: pipx run ruff==0.17.6 check .

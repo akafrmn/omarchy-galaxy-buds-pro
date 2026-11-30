@@ -46,8 +46,10 @@ for name, path in entry_points.items():
     check((ROOT / str(path)).is_file(), f"manifest: entry point {name} missing: {path}")
 
 bar_widget = manifest.get("barWidget", {})
-check(bar_widget.get("defaultSection", "center") in ("left", "center", "right"),
-      "manifest: defaultSection must be left, center or right")
+# Mirrors Util.barSections in the Omarchy shell.
+SECTIONS = ("left", "centerBegin", "center", "centerEnd", "tray", "right")
+check(bar_widget.get("defaultSection", "center") in SECTIONS,
+      f"manifest: defaultSection must be one of {', '.join(SECTIONS)}")
 schema_keys = {entry["key"] for entry in bar_widget.get("schema", [])}
 check(schema_keys == set(bar_widget.get("defaults", {})),
       f"manifest: schema keys {sorted(schema_keys)} != defaults {sorted(bar_widget.get('defaults', {}))}")
