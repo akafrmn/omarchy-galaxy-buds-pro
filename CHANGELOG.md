@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.6.3] - 2026-11-30
+
+### Fixed
+- The helper no longer spins a CPU core after the earbuds disconnect any way other than a clean
+  hang-up (disconnecting from the Bluetooth menu, bluetoothd restarting, handing the audio to
+  another pair, cancelling a firmware install). Its watch on the closed link was never removed,
+  and when the next link reused the same file descriptor two watches raced and dropped it.
+- A Bluetooth hiccup during the 5 s reconnect or audio check (bluetoothd not answering) no longer
+  stops those checks for good, which left the panel on "Disconnected" until the shell restarted.
+  A failing panel command no longer stops the commands after it.
+- Sending to the earbuds waits for room instead of failing when the Bluetooth send buffer is full,
+  which could end a firmware transfer as "connection dropped".
+- Cancelling a firmware download and pressing Install again can no longer start the transfer twice
+  or let the first download's progress or failure land on the second install.
+- The 5-minute firmware download limit now holds against a server that sends a byte at a time.
+- An unreadable firmware message during a transfer now drops the link, so the earbuds leave their
+  update session instead of staying in it.
+- Touch lock on the original Buds, Buds+, Buds Live and Buds Pro shows the state the earbuds
+  confirm instead of the opposite.
+- A firmware lookup that comes back after the link moved to another pair is filed under the model
+  it was made for.
+- Searching for earbuds no longer stops a scan another panel started, and a scan this plugin
+  started is stopped even if the widget is reloaded or its monitor unplugged mid-search.
+- The firmware install confirmation no longer stays open across panel closes, and "Install now"
+  installs the build you clicked Install on, never a newer one offered since. The `fwConfirm`
+  label takes `%1` for the build.
+- Search/Pair, Install, Install now, Not now, Cancel and OK are reachable from the keyboard.
+- Alt/Ctrl/Super with 1–4 no longer switches the noise mode.
+- A low-battery notification is no longer dropped while the previous one is still being sent, and
+  none is sent before the widget's "Low battery warning" setting has arrived.
+- The helper starts from plugin folders whose path has spaces or non-ASCII characters, and a helper
+  that keeps failing restarts with a growing delay (3 s up to 60 s) instead of every 3 s.
+- The plugin status line no longer says "↑ undefined available".
+- The progress animation no longer runs while the panel is closed.
+
+### Changed
+- After `omarchy plugin update`, the panel says when the shell still runs the previous plugin
+  service and needs `omarchy-restart-shell`, instead of buttons silently doing nothing. New label
+  `restartShell`.
+- IPC calls go through the shell's own IPC socket (`ShellIpc`), so keybinds answer faster.
+- CI: actions/checkout and actions/setup-python v7, Python 3.14, ruff pinned to 0.17.6. The
+  manifest check accepts every bar section as `defaultSection`.
+
 ## [2.6.2] - 2026-10-17
 
 ### Fixed
@@ -211,6 +254,7 @@ First release as `io.github.akafrmn.galaxy-buds-pro`, based on
 - Plugin id is now `io.github.akafrmn.galaxy-buds-pro`. Remove `aislandener.galaxy-buds` before
   installing: only one program can hold the earbuds' control link.
 
+[2.6.3]: https://github.com/akafrmn/omarchy-galaxy-buds-pro/releases/tag/v2.6.3
 [2.6.2]: https://github.com/akafrmn/omarchy-galaxy-buds-pro/releases/tag/v2.6.2
 [2.6.1]: https://github.com/akafrmn/omarchy-galaxy-buds-pro/releases/tag/v2.6.1
 [2.6.0]: https://github.com/akafrmn/omarchy-galaxy-buds-pro/releases/tag/v2.6.0
