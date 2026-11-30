@@ -134,6 +134,7 @@ QtObject {
 
   onStateChanged: root.checkLowBattery()
   onLowBatteryEnabledChanged: root.checkLowBattery()
+  onLowBatteryThresholdChanged: root.checkLowBattery()
 
   // Survives a shell reload so a restart does not re-announce a level the user
   // has already been told about.

@@ -402,8 +402,9 @@ Panel {
   readonly property bool firmwareCheck: setting("firmwareCheck", true) === true
   readonly property bool updateCheck: setting("updateCheck", true) === true
   function pushLowBatterySettings() {
-    pushToService("lowBatteryEnabled", lowBatteryEnabled)
+    // Threshold first: enabling runs a check, which must use the user's value.
     pushToService("lowBatteryThreshold", lowBatteryThreshold)
+    pushToService("lowBatteryEnabled", lowBatteryEnabled)
     pushToService("firmwareCheck", firmwareCheck)
     pushToService("updateCheck", updateCheck)
   }
@@ -446,6 +447,10 @@ Panel {
   readonly property int cursorCount: focusableRows.length
   // Rows come and go (confirm, install stages); keep the cursor on one that exists.
   onCursorCountChanged: if (cursorCount > 0 && cursorIndex >= cursorCount) selectCursor(cursorCount - 1)
+  // A different row sliding under the cursor re-derives its chip, so Install now is never inherited.
+  property string cursorRowKey: ""
+  function rowKey(row) { return row ? row.type + ":" + (row.index === undefined ? "" : row.index) : "" }
+  onFocusableRowsChanged: if (rowKey(focusedRow()) !== cursorRowKey) selectCursor(cursorIndex)
   function rowHasCursor(type) {
     var row = focusedRow()
     return row !== null && row.type === type
@@ -695,6 +700,7 @@ Panel {
   function selectCursor(index) {
     cursorIndex = Math.max(0, Math.min(cursorCount - 1, index))
     var row = focusedRow()
+    cursorRowKey = rowKey(row)
     if (isChipRow(row)) {
       var opts = groupOptions(row)
       var selected = selectedGroupIndex(row)
