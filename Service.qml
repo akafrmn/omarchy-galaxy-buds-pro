@@ -1,7 +1,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
 
 // Mounted once per shell session. Bar widgets are mounted once per monitor, and
 // only one process can hold the earbuds' SPP link, so the helper and the state
@@ -178,7 +177,7 @@ QtObject {
   // One handler for the whole session, so a keybind reaches the earbuds
   // regardless of which monitor is focused. Opening the popover is routed
   // through the shell, which picks the bar the pointer is on.
-  property ShellIpc ipc: ShellIpc {
+  property IpcHandler ipc: IpcHandler {
     target: root.pluginId
 
     function cycle(): void { root.cycle() }

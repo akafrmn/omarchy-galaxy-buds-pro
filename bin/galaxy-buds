@@ -76,8 +76,10 @@ PROFILE_GONE_ERRORS = ("profile-unavailable", "InvalidArguments", "ServiceUnknow
 STALE_LINK_MS = 3000
 # GLib.IOCondition bits (the poll(2) values), so tests need no PyGObject.
 IO_IN, IO_ERR, IO_HUP, IO_NVAL = 1, 8, 16, 32
-# Seconds a send may block once the RFCOMM send buffer is full.
-SOCKET_TIMEOUT = 10
+# Seconds a control send may wait for buffer room; inside Find's 1-2 s safety windows.
+SOCKET_TIMEOUT = 0.5
+# Firmware chunks get longer: nothing else may be sent mid-transfer anyway.
+FOTA_SEND_TIMEOUT = 10
 
 MODES = {"off": 0, "anc": 1, "ambient": 2}
 MODE_NAMES = {v: k for k, v in MODES.items()}
@@ -1152,7 +1154,7 @@ class Daemon:
         if self.socket:
             self.disconnect()
         sock = socket.socket(fileno=fd)
-        # The fd is non-blocking; a timeout makes sendall wait for buffer room.
+        # The fd is non-blocking; a short timeout lets sendall wait for buffer room.
         sock.settimeout(SOCKET_TIMEOUT)
         self.link_up(sock)
         self.watch = self.add_watch(sock.fileno(), self.on_readable)
@@ -1598,10 +1600,14 @@ class Daemon:
             return
         if DEBUG and not quiet:
             print(f">> {msg_id} {bytes(payload).hex(' ')} flags={flags:#x}", file=sys.stderr, flush=True)
+        sock = self.socket
         try:
-            self.socket.sendall(encode(msg_id, payload, profile_get(self.profile, "legacy_frame"), flags))
+            sock.settimeout(FOTA_SEND_TIMEOUT)
+            sock.sendall(encode(msg_id, payload, profile_get(self.profile, "legacy_frame"), flags))
         except OSError:
             self.disconnect()
+            return
+        sock.settimeout(SOCKET_TIMEOUT)
 
     def handle_ack(self, acked, params):
         """The earbuds answer our commands with an ack carrying the value they

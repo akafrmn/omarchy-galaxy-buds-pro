@@ -751,6 +751,9 @@ class FakeSocket:
     def sendall(self, data):
         self.frames.append(bytes(data))
 
+    def settimeout(self, value):
+        self.timeouts = getattr(self, "timeouts", []) + [value]
+
     def close(self):
         self.closed = True
 
@@ -2192,11 +2195,23 @@ def test_socket_reads_frames_and_waits_for_send_buffer_room():
                 break
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
+    daemon.socket.settimeout(gb.FOTA_SEND_TIMEOUT)
     daemon.socket.sendall(bytes(big))
     reader.join(5)
     assert sum(got) == big and daemon.socket is not None
     daemon.peer.close()
     daemon.disconnect()
+
+
+def test_control_sends_wait_briefly_and_firmware_sends_longer():
+    daemon = gb.Daemon()
+    daemon.emit = lambda: None
+    daemon.link_up(FakeSocket())
+    daemon.send_flagged(gb.MSG_FOTA_RESULT, bytes([1]), gb.FLAG_RESPONSE)
+    assert daemon.socket.timeouts == [gb.FOTA_SEND_TIMEOUT, gb.SOCKET_TIMEOUT], "firmware waits longer, then restores"
+    daemon.send(gb.MSG_MUTE_EARBUD, bytes([1, 1]))
+    assert daemon.socket.timeouts == [gb.FOTA_SEND_TIMEOUT, gb.SOCKET_TIMEOUT], "control sends keep the short wait"
+    assert gb.SOCKET_TIMEOUT < 1, "a control send must fit inside Find's safety windows"
 
 
 if __name__ == "__main__":

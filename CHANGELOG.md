@@ -43,7 +43,6 @@ All notable changes to this project are documented here. The format follows
 - After `omarchy plugin update`, the panel says when the shell still runs the previous plugin
   service and needs `omarchy-restart-shell`, instead of buttons silently doing nothing. New label
   `restartShell`.
-- IPC calls go through the shell's own IPC socket (`ShellIpc`), so keybinds answer faster.
 - CI: actions/checkout and actions/setup-python v7, Python 3.14, ruff pinned to 0.17.6. The
   manifest check accepts every bar section as `defaultSection`.
 

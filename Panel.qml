@@ -533,6 +533,8 @@ Panel {
   property string confirmBuild: ""
   readonly property string offeredBuild: firmwareUpdate ? String(firmwareUpdate.build || "") : ""
   onOfferedBuildChanged: cancelInstallConfirm()
+  // An install starting anywhere ends this prompt, so it cannot come back after the install.
+  onInstallChanged: if (install) cancelInstallConfirm()
   readonly property bool fwOfferInstallable: connected && firmwareBuild !== null && firmwareUpdate !== null
                                              && firmwareUpdate.installable === true && !install
   readonly property bool fwInstallVisible: fwOfferInstallable && !confirmInstall
