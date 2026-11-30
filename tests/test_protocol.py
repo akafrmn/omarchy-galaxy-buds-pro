@@ -386,6 +386,21 @@ def test_ack_applies_the_value_the_earbuds_report():
     assert daemon.state["touch"] == {"enabled": True, "tap": True}
 
 
+def test_touch_ack_reads_the_lock_byte_the_way_each_model_sends_it():
+    # "byte" models send 1 to lock, so their ack of 1 means locked.
+    for entry in gb.PROFILES + [gb.UNKNOWN_PROFILE]:
+        shape = entry["touch"][0]
+        daemon = gb.Daemon()
+        daemon.profile = entry
+        daemon.emit = lambda: None
+        for enabled in (True, False):
+            sent_payload = gb.lock_payload(shape, enabled, {})
+            daemon.handle_ack(gb.MSG_LOCK_TOUCHPAD, sent_payload)
+            assert daemon.state["touch"]["enabled"] is enabled, (entry["name"], enabled)
+            if shape == "byte":
+                assert gb.parse_touch(sent_payload[0], shape)["enabled"] is enabled
+
+
 def test_commands_do_not_guess_state_before_the_ack():
     daemon = gb.Daemon()
     daemon.profile = profile("buds2pro")
@@ -409,6 +424,33 @@ def test_stdin_handles_two_commands_arriving_together():
     os.close(write_fd)
     os.close(read_fd)
     assert sent == [bytes([0]), bytes([1])]
+
+
+def test_a_failing_command_does_not_stop_the_ones_after_it():
+    import contextlib
+    import io
+    import os
+    read_fd, write_fd = os.pipe()
+    daemon = gb.Daemon()
+    daemon.profile = profile("buds2pro")
+    daemon.state.update(modes=["off", "anc", "ambient"], codec={"card": "bluez_card.X"})
+    daemon.emit = lambda: None
+    sent_payloads = []
+    daemon.send = lambda msg_id, payload=b"": sent_payloads.append(payload)
+    def broken():
+        raise RuntimeError("boom")
+    daemon.refresh_audio = broken
+    os.write(write_fd, b'{"cmd":"codec","value":"a2dp-sink"}\n{"cmd":"noise","value":"anc"}\n')
+    original, gb.pactl = gb.pactl, lambda *args: ""
+    log = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(log):
+            assert daemon.on_stdin(read_fd, 0) is True, "the stdin watch must stay"
+    finally:
+        gb.pactl = original
+        os.close(write_fd)
+        os.close(read_fd)
+    assert sent_payloads == [bytes([1])] and "boom" in log.getvalue()
 
 
 def test_seamless_is_inverted_on_the_wire():
@@ -923,6 +965,62 @@ def test_session_error_connection_loss_cancel_and_watchdog_all_fail_safe():
     assert daemon.flash is None and "stopped answering" in daemon.state["firmware_install"]["error"]
 
 
+def test_a_cancelled_download_never_reaches_a_later_install():
+    daemon = ready_to_flash()
+    jobs = []
+    daemon.spawn = jobs.append          # hold the download threads
+    install = '{"cmd":"firmware_install","value":"R630XXU0AZG2"}'
+    daemon.command(install)
+    daemon.command('{"cmd":"firmware_cancel"}')
+    daemon.command(install)
+    second = daemon.flash
+    jobs[0]()                           # the cancelled download finishes late
+    assert daemon.socket.frames == [], "no FOTA_OPEN from the old download"
+    assert daemon.flash is second and second["stage"] == "downloading"
+    assert daemon.state["firmware_install"] == {"stage": "downloading", "target": "R630XXU0AZG2",
+                                                "percent": 0}, "no progress from the old download"
+    # Its failure must not fail the newer install either.
+    daemon.command('{"cmd":"firmware_cancel"}')
+    daemon.command(install)
+    third = daemon.flash
+    working, daemon.fetch_image = daemon.fetch_image, lambda build, progress: (_ for _ in ()).throw(OSError("x"))
+    jobs[1]()
+    assert daemon.flash is third and daemon.state["firmware_install"]["stage"] == "downloading"
+    jobs[2]()
+    assert daemon.flash is None, "the current install's own failure still counts"
+    daemon.fetch_image = working
+    daemon.command(install)
+    jobs[3]()
+    assert [mid for mid, _, _ in sent(daemon.socket)] == [gb.MSG_FOTA_OPEN], "exactly one session opens"
+
+
+def test_unreadable_firmware_message_mid_transfer_drops_the_link():
+    setup = ((gb.MSG_FOTA_OPEN, bytes([0])), (gb.MSG_FOTA_CONTROL, struct.pack("<Bh", 0, 100)),
+             (gb.MSG_FOTA_CONTROL, struct.pack("<Bh", 1, 6)),
+             (gb.MSG_FOTA_DOWNLOAD_DATA, struct.pack("<I", 0) + bytes([1])))
+    cases = (("opening", 0, (gb.MSG_FOTA_OPEN, b"")),
+             ("waiting", 1, (gb.MSG_FOTA_CONTROL, bytes([0]))),
+             ("transferring", 4, (gb.MSG_FOTA_DOWNLOAD_DATA, b"\0")))
+    for stage, steps, bad in cases:
+        daemon = ready_to_flash()
+        sock = daemon.socket
+        daemon.command('{"cmd":"firmware_install","value":"R630XXU0AZG2"}')
+        for msg_id, payload in setup[:steps]:
+            daemon.handle(msg_id, payload)
+        assert daemon.flash["stage"] == stage
+        daemon.handle(*bad)
+        assert daemon.flash is None and "does not understand" in daemon.state["firmware_install"]["error"]
+        assert sock.closed and daemon.socket is None, f"the FOTA session must end ({stage})"
+    # Installing: the buds own the image now, so the link stays.
+    daemon = ready_to_flash()
+    sock = daemon.socket
+    daemon.command('{"cmd":"firmware_install","value":"R630XXU0AZG2"}')
+    daemon.handle(gb.MSG_FOTA_OPEN, bytes([0]))
+    daemon.handle(gb.MSG_FOTA_UPDATE, bytes([1, 0, 0]))
+    daemon.handle(gb.MSG_FOTA_UPDATE, b"")
+    assert daemon.flash is None and not sock.closed and daemon.socket is sock
+
+
 def test_nothing_else_talks_to_the_earbuds_during_an_install():
     daemon = ready_to_flash()
     daemon.command('{"cmd":"firmware_install","value":"R630XXU0AZG2"}')
@@ -986,6 +1084,25 @@ def test_firmware_status_is_checking_while_the_lookup_runs():
     assert daemon.state["firmware_latest"] == {"status": "checking"}
     pending[0]()
     assert daemon.state["firmware_latest"]["status"] == "available"
+
+
+def test_firmware_lookup_is_filed_under_the_model_it_started_for():
+    pending = []
+    daemon = firmware_daemon(lambda model: {"not": "a list"})
+    daemon.spawn = pending.append
+    daemon.firmware_check = True
+    daemon.handle(gb.MSG_VERSION_INFO_LONG, LIVE_VERSION_INFO)
+    assert ("Buds3Pro", "R630XXU0AZD2") in daemon.firmware_checked
+    daemon.profile = profile("buds2pro")   # another pair took over meanwhile
+    pending.pop()()
+    assert ("Buds3Pro", "R630XXU0AZD2") not in daemon.firmware_checked, "the failed check may retry"
+    daemon.fetch_firmware = lambda model: LIVE_BUILDS
+    daemon.profile = profile("buds3pro")
+    daemon.check_firmware()
+    daemon.profile = profile("buds2pro")
+    pending.pop()()
+    assert ("Buds3Pro", "R630XXU0AZD2") in daemon.firmware_results
+    assert ("Buds2Pro", "R630XXU0AZD2") not in daemon.firmware_results
 
 
 def test_install_reports_download_and_transfer_progress():
@@ -1066,7 +1183,7 @@ class FakeResponse:
     def __init__(self, data, url):
         self.data, self.url = data, url
 
-    def read(self, n):
+    def read1(self, n):
         chunk, self.data = self.data[:n], self.data[n:]
         return chunk
 
@@ -1080,7 +1197,7 @@ class FakeResponse:
         return False
 
 
-def fetch_with(served, url=None, pinned=None, clock=None):
+def fetch_with(served, url=None, pinned=None, clock=None, response=FakeResponse):
     """fetch_firmware_image against a fake opener: (bytes or FirmwareError, what it asked for)."""
     import urllib.request
     image, _ = make_image()
@@ -1090,7 +1207,7 @@ def fetch_with(served, url=None, pinned=None, clock=None):
     class Opener:
         def open(self, request, timeout):
             seen.update(url=request.full_url, timeout=timeout)
-            return FakeResponse(served, url or request.full_url)
+            return response(served, url or request.full_url)
 
     def build_opener(*handlers):
         seen["handlers"] = handlers
@@ -1136,6 +1253,23 @@ def test_fetch_refuses_oversize_unpinned_slow_and_foreign_downloads():
     assert cases["unpinned"][1] == {}, "an unpinned build is never requested"
 
 
+class TrickleResponse(FakeResponse):
+    def read1(self, n):
+        return super().read1(min(n, 10))
+
+    def read(self, n):
+        raise AssertionError("read(n) waits for all n bytes, past any deadline")
+
+
+def test_fetch_deadline_holds_against_a_trickling_server():
+    import itertools
+    image, _ = make_image()
+    ticks = itertools.count(0, 2)   # two seconds per ten bytes
+    result, _ = fetch_with(image, clock=lambda: next(ticks), response=TrickleResponse)
+    assert isinstance(result, gb.FirmwareError) and "too long" in str(result)
+    assert fetch_with(image, response=TrickleResponse)[0] == image, "a slow but timely one completes"
+
+
 # ---- BlueZ restarts --------------------------------------------------------
 
 class FakeDBusException(Exception):
@@ -1148,6 +1282,7 @@ def fake_dbus():
     import types
     module = types.ModuleType("dbus")
     module.DBusException = FakeDBusException
+    module.Interface = lambda obj, name: obj
     sys.modules.setdefault("dbus", module)
     return sys.modules["dbus"]
 
@@ -1311,6 +1446,57 @@ def test_other_connect_errors_keep_the_registration():
     assert daemon.registered
     daemon.on_connect_error(Exception("org.bluez.Error.AlreadyConnected"))
     assert daemon.registered
+
+
+class FakeBus:
+    def get_object(self, name, path):
+        raise fake_dbus().DBusException("org.freedesktop.DBus.Error.NoReply")
+
+
+def no_reply(bus):
+    raise fake_dbus().DBusException("org.freedesktop.DBus.Error.NoReply")
+
+
+def quiet(job):
+    """Run job with stderr captured: (its result, what it logged)."""
+    import contextlib
+    import io
+    log = io.StringIO()
+    with contextlib.redirect_stderr(log):
+        result = job()
+    return result, log.getvalue()
+
+
+def test_dbus_errors_never_end_the_connect_timer():
+    daemon = restartable_daemon()
+    daemon.registered = True
+    daemon.bus = FakeBus()
+    daemon.find_device = no_reply
+    result, log = quiet(daemon.connect)
+    assert result is True and daemon.connecting is False and "lookup failed" in log
+    # The lookup works but the ConnectProfile proxy call fails.
+    daemon.find_device = lambda bus: ("/dev_A", {"Connected": True, "Address": "AA:BB:CC:DD:EE:FF",
+                                                 "UUIDs": [gb.SPP_NEW], "Alias": "Buds3 Pro"})
+    result, log = quiet(daemon.connect)
+    assert result is True and "ConnectProfile failed" in log
+    assert daemon.connecting is False, "a stuck flag would block every later tick"
+
+
+def test_dbus_errors_never_end_the_audio_timer():
+    daemon = restartable_daemon()
+    daemon.socket = sock = FakeSocket()
+    daemon.state["address"] = "40:35:E6:0C:B4:A1"
+    daemon.bus = FakeBus()
+    daemon.find_device = no_reply
+    originals = gb.pactl, gb.address_from_sink
+    gb.pactl = lambda *args: ""
+    gb.address_from_sink = lambda name: "AA:BB:CC:DD:EE:FF"
+    try:
+        result, log = quiet(daemon.refresh_audio)
+    finally:
+        gb.pactl, gb.address_from_sink = originals
+    assert result is True and "lookup failed" in log
+    assert daemon.socket is sock and not sock.closed, "a failed lookup is no reason to drop the link"
 
 
 # ---- plugin update check --------------------------------------------------
@@ -1827,6 +2013,7 @@ def test_find_stops_before_the_helper_exits():
 
 
 def test_find_hands_over_with_a_stop_when_the_audio_moves_to_another_pair():
+    fake_dbus()
     daemon = finding_daemon()
     daemon.command('{"cmd":"find_start"}')
     sock = daemon.socket
@@ -1879,6 +2066,137 @@ def test_find_reasons_are_codes_the_panel_translates():
         match = re.search(r'"%s": t\("(\w+)"' % code, panel)
         assert match, f"Panel.qml does not translate {code}"
         assert match.group(1) in readme and match.group(1) in manifest, match.group(1)
+
+
+# ---- socket watch -----------------------------------------------------------
+
+def watched_daemon():
+    # A real non-blocking socket as BlueZ hands it over; GLib watch calls recorded.
+    import os
+    import socket
+    daemon = gb.Daemon()
+    daemon.profile = profile("buds3pro")
+    daemon.emit = lambda: None
+    daemon.watches, daemon.removed = {}, []
+    ids = iter(range(1, 1000))
+    def add_watch(fd, job):
+        source = next(ids)
+        daemon.watches[source] = fd
+        return source
+    def remove_watch(source):
+        assert source in daemon.watches, f"source {source} removed twice"
+        del daemon.watches[source]
+        daemon.removed.append(source)
+    daemon.add_watch, daemon.remove_watch = add_watch, remove_watch
+    ours, daemon.peer = socket.socketpair()
+    fd = ours.detach()
+    os.set_blocking(fd, False)
+    daemon.on_new_connection(fd)
+    return daemon
+
+
+def test_socket_watch_is_removed_on_every_disconnect_path():
+    import socket
+
+    def hand_over(daemon):
+        fake_dbus()
+        daemon.should_retarget = lambda: True
+        daemon.connect = lambda: True
+        original, gb.pactl = gb.pactl, lambda *args: ""
+        try:
+            daemon.refresh_audio()
+        finally:
+            gb.pactl = original
+
+    def mid_transfer(daemon, now):
+        daemon.flash = {"target": "R630XXU0AZG2", "stage": "transferring", "deadline": 0.0}
+        daemon.clock = lambda: now
+
+    def failed_send(daemon):
+        daemon.socket.shutdown(socket.SHUT_WR)
+        daemon.send(gb.MSG_STATUS)
+
+    paths = {
+        "RequestDisconnection": lambda d: d.disconnect(),
+        "bluetoothd gone": lambda d: d.on_bluez_owner_changed("org.bluez", ":1.5", ""),
+        "audio hand-over": hand_over,
+        "firmware cancel": lambda d: (mid_transfer(d, 0.0), d.cancel_firmware()),
+        "firmware watchdog": lambda d: (mid_transfer(d, 99.0), d.flash_watchdog()),
+        "failed send": failed_send,
+    }
+    for name, path in paths.items():
+        daemon = watched_daemon()
+        (source, fd), = daemon.watches.items()
+        path(daemon)
+        daemon.peer.close()
+        assert daemon.socket is None, name
+        assert daemon.watch is None and daemon.watches == {} and daemon.removed == [source], name
+        assert daemon.on_readable(fd, gb.IO_NVAL) is False, f"{name}: a late callback just ends"
+
+
+def test_watch_ended_by_glib_is_not_removed_again():
+    for condition in (gb.IO_HUP, gb.IO_ERR, gb.IO_NVAL, gb.IO_IN):
+        daemon = watched_daemon()
+        (source, fd), = daemon.watches.items()
+        daemon.peer.close()   # IO_IN then reads EOF
+        assert daemon.on_readable(fd, condition) is False, condition
+        assert daemon.socket is None and daemon.watch is None
+        assert daemon.removed == [], "returning False already removed it; removing again warns"
+        daemon.disconnect()
+        assert daemon.removed == []
+
+
+def test_stale_watch_never_touches_the_current_link():
+    import os
+    daemon = watched_daemon()
+    (source, fd), = daemon.watches.items()
+    other = os.dup(fd)   # an fd that is not the link's
+    try:
+        assert daemon.on_readable(other, gb.IO_HUP) is False
+    finally:
+        os.close(other)
+    assert daemon.socket is not None and daemon.watch == source and daemon.removed == []
+    daemon.peer.close()
+    daemon.disconnect()
+
+
+def test_a_second_socket_replaces_the_first_and_its_watch():
+    import socket
+    daemon = watched_daemon()
+    first, first_peer = daemon.socket, daemon.peer
+    (old, _), = daemon.watches.items()
+    ours, daemon.peer = socket.socketpair()
+    daemon.on_new_connection(ours.detach())
+    assert first.fileno() == -1 and daemon.removed == [old], "the old socket and its watch are gone"
+    assert list(daemon.watches.values()) == [daemon.socket.fileno()] and daemon.watch in daemon.watches
+    assert daemon.state["connected"] is True
+    first_peer.close()
+    daemon.peer.close()
+    daemon.disconnect()
+
+
+def test_socket_reads_frames_and_waits_for_send_buffer_room():
+    import threading
+    daemon = watched_daemon()
+    assert daemon.socket.gettimeout() == gb.SOCKET_TIMEOUT
+    (source, fd), = daemon.watches.items()
+    daemon.peer.sendall(gb.encode(gb.MSG_STATUS, bytes([5, 90, 88, 1, 0, 0x11, 70, 0x00])))
+    assert daemon.on_readable(fd, gb.IO_IN) is True
+    assert daemon.state["battery"]["left"] == 90
+    # Far more than a socket buffer holds: sendall must wait, not raise.
+    big, got = 4 * 1024 * 1024, []
+    def drain():
+        while sum(got) < big:
+            got.append(len(daemon.peer.recv(65536)))
+            if not got[-1]:
+                break
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    daemon.socket.sendall(bytes(big))
+    reader.join(5)
+    assert sum(got) == big and daemon.socket is not None
+    daemon.peer.close()
+    daemon.disconnect()
 
 
 if __name__ == "__main__":
